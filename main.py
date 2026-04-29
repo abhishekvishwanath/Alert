@@ -92,7 +92,7 @@ def main() -> None:
     alert_cooldown_s = float(os.environ.get("ALERT_COOLDOWN_S", "1.0"))
     require_both_fast = _env_bool("THREAT_REQUIRE_BOTH_FAST", True)
     threat_confirm_streak = max(1, _env_int("THREAT_CONFIRM_STREAK", 2))
-    threat_score_for_streak = _env_int("THREAT_SCORE_FOR_STREAK", 7)
+    threat_score_for_streak = _env_int("THREAT_SCORE_FOR_STREAK", 8)
     last_threat_score = 0
     last_threat_reason = "no threat indicators"
     threat_streak = 0
@@ -195,26 +195,26 @@ def main() -> None:
                     dt_pose_seconds=dt_pose,
                     image_diag_px=diag,
                     hand_disp_thresh_px=float(os.environ.get("THREAT_HAND_DISP_PX", "34")),
-                    hand_speed_thresh_px_s=float(os.environ.get("THREAT_HAND_SPEED_PX_S", "200")),
+                    hand_speed_thresh_px_s=float(os.environ.get("THREAT_HAND_SPEED_PX_S", "240")),
                     fall_disp_thresh_px=float(os.environ.get("THREAT_FALL_DISP_PX", "62")),
-                    fall_speed_thresh_px_s=float(os.environ.get("THREAT_FALL_SPEED_PX_S", "220")),
-                    close_distance_thresh_px=float(os.environ.get("THREAT_CLOSE_DIST_PX", "125")),
-                    fast_motion_disp_thresh_px=float(os.environ.get("THREAT_PAIR_DISP_PX", "26")),
-                    fast_motion_speed_thresh_px_s=float(os.environ.get("THREAT_PAIR_SPEED_PX_S", "140")),
+                    fall_speed_thresh_px_s=float(os.environ.get("THREAT_FALL_SPEED_PX_S", "260")),
+                    close_distance_thresh_px=float(os.environ.get("THREAT_CLOSE_DIST_PX", "110")),
+                    contact_distance_thresh_px=float(os.environ.get("THREAT_CONTACT_DIST_PX", "55")),
+                    fast_motion_disp_thresh_px=float(os.environ.get("THREAT_PAIR_DISP_PX", "34")),
+                    fast_motion_speed_thresh_px_s=float(os.environ.get("THREAT_PAIR_SPEED_PX_S", "220")),
                     require_both_fast_when_close=require_both_fast,
                     max_motion_frac_of_diag=float(os.environ.get("THREAT_MAX_MOTION_FRAC_DIAG", "0.32")),
                 )
                 last_threat_score = threat_score
                 last_threat_reason = threat_reason
-                if threat_score >= threat_score_for_streak:
-                    threat_streak += 1
-                else:
-                    threat_streak = 0
+                # Contact-only detector returns score=10 when contact is detected.
+                contact_now = threat_score > 0
             else:
                 threat_score = last_threat_score
                 threat_reason = last_threat_reason
+                contact_now = False
 
-            is_threat = threat_streak >= threat_confirm_streak
+            is_threat = contact_now
             reason_text = threat_reason.strip() if threat_reason else "no threat indicators"
             if len(reason_text) > 70:
                 reason_text = reason_text[:67] + "..."

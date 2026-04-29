@@ -15,9 +15,10 @@ Landmark = Tuple[float, float, float, float]  # (x_px, y_px, z, visibility)
 Landmarks = List[Landmark]
 MultiLandmarks = Mapping[str, Landmarks]
 
-# Stricter visibility reduces noisy wrist "teleport" false positives
-_VIS_TORSO = 0.45
-_VIS_WRIST = 0.52
+# Contact-only mode should be permissive: wrist/torso visibility can drop
+# heavily during occlusion (hands touching/overlapping).
+_VIS_TORSO = 0.25
+_VIS_WRIST = 0.25
 
 
 def _xy(landmarks: Landmarks, idx: int, min_vis: float) -> Optional[Tuple[float, float]]:
@@ -77,6 +78,42 @@ def _centroid(landmarks: Landmarks) -> Optional[Tuple[float, float]]:
     return (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
 
 
+def _min_contact_distance(a_lm: Landmarks, b_lm: Landmarks) -> Optional[float]:
+    """
+    Estimate physical contact by checking the smallest wrist-to-wrist or
+    wrist-to-torso distance between two people.
+    """
+    a_pts: List[Tuple[float, float]] = []
+    b_pts: List[Tuple[float, float]] = []
+
+    for idx in (LEFT_WRIST, RIGHT_WRIST):
+        p = _xy(a_lm, idx, _VIS_WRIST)
+        if p is not None:
+            a_pts.append(p)
+        q = _xy(b_lm, idx, _VIS_WRIST)
+        if q is not None:
+            b_pts.append(q)
+
+    for idx in (LEFT_SHOULDER, RIGHT_SHOULDER, LEFT_HIP, RIGHT_HIP):
+        p = _xy(a_lm, idx, _VIS_TORSO)
+        if p is not None:
+            a_pts.append(p)
+        q = _xy(b_lm, idx, _VIS_TORSO)
+        if q is not None:
+            b_pts.append(q)
+
+    if not a_pts or not b_pts:
+        return None
+
+    best: Optional[float] = None
+    for pa in a_pts:
+        for pb in b_pts:
+            d = math.hypot(pa[0] - pb[0], pa[1] - pb[1])
+            if best is None or d < best:
+                best = d
+    return best
+
+
 def _downward_delta(landmarks: Landmarks, prev: Landmarks) -> Optional[float]:
     curr_pts: List[Tuple[float, float]] = []
     prev_pts: List[Tuple[float, float]] = []
@@ -115,80 +152,30 @@ def detect_threat(
     dt_pose_seconds: Optional[float] = None,
     image_diag_px: Optional[float] = None,
     hand_disp_thresh_px: float = 32.0,
-    hand_speed_thresh_px_s: float = 200.0,
+    hand_speed_thresh_px_s: float = 240.0,
     fall_disp_thresh_px: float = 62.0,
-    fall_speed_thresh_px_s: float = 220.0,
-    close_distance_thresh_px: float = 130.0,
-    fast_motion_disp_thresh_px: float = 26.0,
-    fast_motion_speed_thresh_px_s: float = 140.0,
+    fall_speed_thresh_px_s: float = 260.0,
+    close_distance_thresh_px: float = 110.0,
+    contact_distance_thresh_px: float = 55.0,
+    fast_motion_disp_thresh_px: float = 34.0,
+    fast_motion_speed_thresh_px_s: float = 220.0,
     require_both_fast_when_close: bool = True,
     max_motion_frac_of_diag: float = 0.32,
 ) -> Tuple[int, str]:
     """
-    Heuristic threat scoring (0–10). Uses torso-relative hand motion to reduce
-    false positives from walking, swaying, and global bounding-box drift.
+    Contact-only threat scoring (0–10).
+
+    Per your request: alarm only when "contact" between two people is detected.
+    No thresholds on aggressive hand movement; only the estimated physical
+    contact distance is used.
     """
-    curr, prev = _to_multi(landmarks, previous_landmarks)
-    stride = max(1, int(pose_stride))
-    dt = float(dt_pose_seconds) if dt_pose_seconds is not None and dt_pose_seconds > 1e-4 else None
+    curr, _prev = _to_multi(landmarks, previous_landmarks)
 
     diag = float(image_diag_px) if image_diag_px is not None and image_diag_px > 1.0 else 720.0
-    jump_reject = max(80.0, float(max_motion_frac_of_diag) * diag)
-
-    close_thr = float(close_distance_thresh_px)
-    close_thr = min(close_thr, 0.22 * diag)
-
-    score = 0
-    reasons: List[str] = []
-
-    pair_fast: Dict[str, bool] = {}
-
-    for pid, lm in curr.items():
-        prev_lm = prev.get(pid)
-        if not prev_lm:
-            continue
-
-        raw_hand = _mean_hand_displacement_torso_relative(lm, prev_lm)
-        if raw_hand is None:
-            continue
-        if raw_hand > jump_reject:
-            continue
-
-        eff_per_frame = raw_hand / stride
-
-        if dt is not None:
-            v_hand = raw_hand / dt
-            hand_hit = v_hand >= hand_speed_thresh_px_s
-            hand_lbl = f"{v_hand:.0f}px/s (rel)"
-            pair_hit = v_hand >= fast_motion_speed_thresh_px_s
-        else:
-            hand_hit = eff_per_frame >= hand_disp_thresh_px
-            hand_lbl = f"{eff_per_frame:.1f}px/frm (rel, ÷{stride})"
-            pair_hit = eff_per_frame >= fast_motion_disp_thresh_px
-
-        pair_fast[pid] = pair_hit
-
-        if hand_hit:
-            score += 3
-            reasons.append(f"{pid}: high hand motion ({hand_lbl})")
-
-        raw_down = _downward_delta(lm, prev_lm)
-        if raw_down is not None and raw_down > 0:
-            if raw_down > jump_reject:
-                continue
-            if dt is not None:
-                v_down = raw_down / dt
-                fall_hit = v_down >= fall_speed_thresh_px_s
-                fall_lbl = f"{v_down:.0f}px/s drop"
-            else:
-                eff_d = raw_down / stride
-                v_down = eff_d
-                fall_hit = eff_d >= fall_disp_thresh_px
-                fall_lbl = f"{eff_d:.1f}px/frm drop (÷{stride})"
-
-            if fall_hit:
-                score += 5
-                reasons.append(f"{pid}: rapid downward torso ({fall_lbl})")
+    # We still need a distance threshold to define "contact", but we do NOT
+    # incorporate any motion/aggression conditions.
+    # Make it more tolerant to pose noise / pixel scaling.
+    contact_thr = max(25.0, min(float(contact_distance_thresh_px) * 1.8, 0.12 * diag))
 
     ids = list(curr.keys())
     centroids: Dict[str, Tuple[float, float]] = {}
@@ -197,7 +184,13 @@ def detect_threat(
         if c is not None:
             centroids[pid] = c
 
-    close_and_fast = False
+    # Optional cheap prune: ignore pairs that are obviously far apart.
+    # contact_thr is still the real decision criterion.
+    # Prune pairs quickly, but keep it wide enough that contact isn't filtered out.
+    close_thr = max(contact_thr, min(float(close_distance_thresh_px) * 1.5, 0.25 * diag))
+    # If pose points for the wrists/torso are occluded, use centroid proximity as a fallback.
+    centroid_contact_thr = 0.65 * close_thr
+
     for i in range(len(ids)):
         for j in range(i + 1, len(ids)):
             a, b = ids[i], ids[j]
@@ -209,27 +202,13 @@ def detect_threat(
             if dist > close_thr:
                 continue
 
-            fa = pair_fast.get(a, False)
-            fb = pair_fast.get(b, False)
-            if require_both_fast_when_close:
-                mutual = fa and fb
+            contact_dist = _min_contact_distance(curr[a], curr[b])
+            if contact_dist is not None:
+                if contact_dist <= contact_thr:
+                    return 10, f"{a}&{b}: contact ({contact_dist:.0f}px)"
             else:
-                mutual = fa or fb
+                # Fallback: if the two bodies are very close, treat as contact.
+                if dist <= centroid_contact_thr:
+                    return 10, f"{a}&{b}: contact (centroid {dist:.0f}px)"
 
-            if mutual:
-                close_and_fast = True
-                if require_both_fast_when_close:
-                    reasons.append(f"{a}&{b}: close ({dist:.0f}px) + mutual fast motion")
-                else:
-                    reasons.append(f"{a}&{b}: close ({dist:.0f}px) + fast motion")
-                break
-        if close_and_fast:
-            break
-
-    if close_and_fast:
-        score += 4
-
-    score = max(0, min(10, score))
-    if not reasons:
-        return score, "no threat indicators"
-    return score, "; ".join(reasons)
+    return 0, "no contact"
