@@ -1,0 +1,6 @@
+opencv-python
+mediapipe
+ultralytics
+numpy
+# Optional on Raspberry Pi (GPIO alarm): pip install RPi.GPIO
+# Optional on Raspberry Pi Camera Module (Bullseye/Bookworm): pip install picamera2
